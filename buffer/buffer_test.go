@@ -5,6 +5,7 @@ import (
 	"bytes"
 	gocontext "context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -15,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -890,4 +892,49 @@ type unwrapper struct {
 
 func (u unwrapper) Unwrap() http.ResponseWriter {
 	return u.ResponseWriter
+}
+
+func TestBuffer_requestBodyReadError(t *testing.T) {
+	testCases := []struct {
+		desc     string
+		err      error
+		expected int
+	}{
+		{
+			desc: "read timeout",
+			// net/http wraps os.ErrDeadlineExceeded when an HTTP/2 stream hits its read timeout.
+			err:      fmt.Errorf("%w", os.ErrDeadlineExceeded),
+			expected: http.StatusRequestTimeout,
+		},
+		{
+			desc:     "client canceled",
+			err:      gocontext.Canceled,
+			expected: utils.StatusClientClosedRequest,
+		},
+		{
+			desc:     "other error",
+			err:      errors.New("boom"),
+			expected: http.StatusInternalServerError,
+		},
+	}
+
+	for _, test := range testCases {
+		t.Run(test.desc, func(t *testing.T) {
+			t.Parallel()
+
+			next := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+				t.Error("next handler must not be called")
+			})
+
+			st, err := New(next)
+			require.NoError(t, err)
+
+			req := httptest.NewRequest(http.MethodPost, "http://localhost", iotest.ErrReader(test.err))
+			rw := httptest.NewRecorder()
+
+			st.ServeHTTP(rw, req)
+
+			assert.Equal(t, test.expected, rw.Code)
+		})
+	}
 }

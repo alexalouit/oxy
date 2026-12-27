@@ -36,6 +36,7 @@ package buffer
 
 import (
 	"bufio"
+	gocontext "context"
 	"errors"
 	"io"
 	"net"
@@ -154,13 +155,13 @@ func (b *Buffer) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		if err != nil || body == nil {
 			if req.Context().Err() != nil {
 				b.log.Error("vulcand/oxy/buffer: error when reading request body, err: %v", req.Context().Err())
-				b.errHandler.ServeHTTP(w, req, req.Context().Err())
+				b.errHandler.ServeHTTP(w, req, &RequestBodyError{Err: req.Context().Err()})
 
 				return
 			}
 
 			b.log.Error("vulcand/oxy/buffer: error when reading request body, err: %v", err)
-			b.errHandler.ServeHTTP(w, req, err)
+			b.errHandler.ServeHTTP(w, req, &RequestBodyError{Err: err})
 
 			return
 		}
@@ -427,6 +428,19 @@ func (b *bufferWriter) expectBody(r *http.Request) bool {
 	return true
 }
 
+// RequestBodyError is passed to the error handler when the request body cannot be read from the client.
+type RequestBodyError struct {
+	Err error
+}
+
+func (e *RequestBodyError) Error() string {
+	return "reading request body: " + e.Err.Error()
+}
+
+func (e *RequestBodyError) Unwrap() error {
+	return e.Err
+}
+
 // SizeErrHandler Size error handler.
 type SizeErrHandler struct{}
 
@@ -436,6 +450,23 @@ func (e *SizeErrHandler) ServeHTTP(w http.ResponseWriter, req *http.Request, err
 		_, _ = w.Write([]byte(http.StatusText(http.StatusRequestEntityTooLarge)))
 
 		return
+	}
+
+	// The client failed to send its body: answer with a client error, not a gateway one.
+	if _, ok := errors.AsType[*RequestBodyError](err); ok {
+		if errors.Is(err, gocontext.Canceled) {
+			w.WriteHeader(utils.StatusClientClosedRequest)
+			_, _ = w.Write([]byte(utils.StatusClientClosedRequestText))
+
+			return
+		}
+
+		if netErr, ok := errors.AsType[net.Error](err); ok && netErr.Timeout() {
+			w.WriteHeader(http.StatusRequestTimeout)
+			_, _ = w.Write([]byte(http.StatusText(http.StatusRequestTimeout)))
+
+			return
+		}
 	}
 
 	utils.DefaultHandler.ServeHTTP(w, req, err)
